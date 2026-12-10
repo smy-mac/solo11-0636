@@ -91,13 +91,25 @@ def _preflight(message):
             raise ValueError('expanded frame exceeds limit')
 
 
-def encode(message, *, compressed=True):
-    """Encode one validated object as a deterministic SNM1 or SNR1 frame."""
-    _preflight(message)
-    output = bytearray(HEADER.size)
-    earliest = {}
+class CanonicalFrameBuilder:
+    """Incremental deterministic SNM1/SNR1 frame writer.
 
-    def write_name(name):
+    The encoding logic is identical to :func:`encode`; appending one atomic
+    entry at a time lets a planner measure the exact wire length of every
+    contiguous prefix without re-encoding the whole segment.
+    """
+
+    def __init__(self, *, compressed=True):
+        self.compressed = compressed
+        self.output = bytearray(HEADER.size)
+        self.earliest = {}
+        self.questions = 0
+        self.records = 0
+
+    def _write_name(self, name):
+        output = self.output
+        earliest = self.earliest
+        compressed = self.compressed
         count = len(name)
         jumps = 0
         target = None
@@ -123,23 +135,44 @@ def encode(message, *, compressed=True):
             for index, position in enumerate(positions):
                 earliest.setdefault(name[index:], (position, jumps))
 
-    for question in message.questions:
-        write_name(question.name)
-        output.extend(U16.pack(question.type))
-    for record in message.records:
-        write_name(record.owner)
-        output.extend(U16.pack(record.type))
-        length_at = len(output)
-        output.extend(b'\0\0')
+    def add_question(self, question):
+        self._write_name(question.name)
+        self.output.extend(U16.pack(question.type))
+        self.questions += 1
+
+    def add_record(self, record):
+        self._write_name(record.owner)
+        self.output.extend(U16.pack(record.type))
+        length_at = len(self.output)
+        self.output.extend(b'\0\0')
         if record.type == 1:
-            write_name(record.payload)
+            self._write_name(record.payload)
         else:
-            output.extend(record.payload)
-        U16.pack_into(output, length_at, len(output) - length_at - 2)
-    HEADER.pack_into(output, 0, _magic(compressed), 1, len(output) + 4,
-                     len(message.questions), len(message.records))
-    output.extend(U32.pack(zlib.crc32(output)))
-    return bytes(output)
+            self.output.extend(record.payload)
+        U16.pack_into(self.output, length_at, len(self.output) - length_at - 2)
+        self.records += 1
+
+    @property
+    def wire_length(self):
+        """Final frame length for the entries appended so far, CRC included."""
+        return len(self.output) + U32.size
+
+    def build(self):
+        HEADER.pack_into(self.output, 0, _magic(self.compressed), 1,
+                         len(self.output) + 4, self.questions, self.records)
+        self.output.extend(U32.pack(zlib.crc32(self.output)))
+        return bytes(self.output)
+
+
+def encode(message, *, compressed=True):
+    """Encode one validated object as a deterministic SNM1 or SNR1 frame."""
+    _preflight(message)
+    builder = CanonicalFrameBuilder(compressed=compressed)
+    for question in message.questions:
+        builder.add_question(question)
+    for record in message.records:
+        builder.add_record(record)
+    return builder.build()
 
 
 class _Body:

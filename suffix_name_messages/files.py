@@ -8,6 +8,7 @@ import stat
 import time
 import unicodedata
 
+from .batch import scan_batch, verify_batch_stage
 from .codec import BLOCK, STREAM, Decoder, FormatError, encode
 
 _PRIVATE = '.snm-v1-'
@@ -99,7 +100,8 @@ def _remove_stage(parent, name):
     os.unlink(name, dir_fd=parent)
 
 
-def _publish(source_fd, source, compressed, destination, deadline, before_replace):
+def _publish(source_fd, source, compressed, destination, deadline, before_replace,
+             batch_limit=None):
     directory, name = os.path.split(os.fspath(destination))
     if name in ('', '.', '..') or name.casefold().startswith(_PRIVATE):
         raise FormatError('target_name', 0)
@@ -139,15 +141,30 @@ def _publish(source_fd, source, compressed, destination, deadline, before_replac
         try:
             os.fchmod(fd, 0o600)
             size = source.st_size if stat.S_ISREG(source.st_mode) else None
-            result = _scan(source_fd, compressed, fd, deadline=deadline, source_size=size)
-            offset = result['input_bytes']
-            os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                checked = _scan(fd, not compressed, source_size=result['output_bytes'])
-            except FormatError as error:
-                raise FormatError('stage_verify', offset) from error
-            if any(checked[k] != result[k] for k in ('frames', 'raw_bytes', 'sha256')) or checked['input_bytes'] != result['output_bytes']:
-                raise FormatError('stage_verify', offset)
+            if batch_limit is not None:
+                result = scan_batch(source_fd, batch_limit, fd,
+                                    deadline=deadline, source_size=size)
+                offset = result['input_bytes']
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    checked = verify_batch_stage(fd, source_size=result['output_bytes'])
+                except FormatError as error:
+                    raise FormatError('stage_verify', offset) from error
+                if (checked['frames'] != result['frames']
+                        or checked['entry_sha256'] != result['entry_sha256']
+                        or checked['entry_bytes'] != result['entry_bytes']
+                        or checked['input_bytes'] != result['output_bytes']):
+                    raise FormatError('stage_verify', offset)
+            else:
+                result = _scan(source_fd, compressed, fd, deadline=deadline, source_size=size)
+                offset = result['input_bytes']
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    checked = _scan(fd, not compressed, source_size=result['output_bytes'])
+                except FormatError as error:
+                    raise FormatError('stage_verify', offset) from error
+                if any(checked[k] != result[k] for k in ('frames', 'raw_bytes', 'sha256')) or checked['input_bytes'] != result['output_bytes']:
+                    raise FormatError('stage_verify', offset)
             os.fsync(fd)
             if before_replace is not None:
                 before_replace()
@@ -169,9 +186,15 @@ def _publish(source_fd, source, compressed, destination, deadline, before_replac
                 _remove_stage(parent, stage_name)
 
 
-def run(action, source, destination=None, *, stdin_fd=0, before_replace=None):
+BATCH_ACTIONS = ('batch', 'split', 'segment')
+
+
+def run(action, source, destination=None, *, stdin_fd=0, before_replace=None,
+        frame_limit=None):
     """Execute the same file operation as the CLI."""
-    if action not in ('encode', 'decode', 'verify') or (destination is None) != (action == 'verify'):
+    if action in BATCH_ACTIONS:
+        action = 'batch'
+    if action not in ('encode', 'decode', 'verify', 'batch') or (destination is None) != (action == 'verify'):
         raise ValueError('invalid file operation')
     with ExitStack() as opened:
         try:
@@ -185,6 +208,15 @@ def run(action, source, destination=None, *, stdin_fd=0, before_replace=None):
         if source != '-' and not regular:
             raise FormatError('input_type', 0)
         deadline = None if regular else time.monotonic() + 60
+        if action == 'batch':
+            if not (type(frame_limit) is int and not isinstance(frame_limit, bool)
+                    and 17 <= frame_limit <= 65535):
+                raise ValueError('frame_limit must be an integer in [17, 65535]')
+            try:
+                return _publish(fd, info, True, destination, deadline,
+                                before_replace, batch_limit=frame_limit)
+            except OSError as error:
+                raise FormatError('output_io', 0) from error
         if action != 'verify':
             try:
                 return _publish(fd, info, action == 'decode', destination, deadline, before_replace)
