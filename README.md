@@ -22,6 +22,14 @@ cmp /tmp/directory.raw /tmp/directory.restored
 
 成功时 stdout 上的 JSON 包含 `frames`、`input_bytes`、`output_bytes`、`raw_bytes` 和 `sha256`。`sha256` 针对规范原始流，`raw_bytes` 是其长度。`verify` 只检查压缩流，`output_bytes` 为 0。失败时退出码非零，stderr 格式为 `<类别> at <绝对字节偏移>`。用法错误由参数解析器处理。
 
+### 单份回执收件
+
+嵌入式收件器可用显式启用的 `ReceiptReceiver(handler)` 从本地队列逐份收取回执。队列为每份回执提供一个来源对象：`size` 属性给出含帧头和 CRC 的可信总字节数，`read(n)` 向前读取且可能短读，`cancel()` 通知队列放弃本份。`receive(source)` 恰好消费一份完整 v1 帧（`SNM1` 或 `SNR1`，总长须与 `size` 及帧头一致），校验 CRC、结构与展开限额后把消息同步交给 `handler`，不读取下一份回执。合法但非规范的压缩表示照常接受，产物与 `Decoder` 相同。
+
+退回时抛出 `FormatError`，`category` 为 v1 类别，`offset` 以本份回执首字节为零点，并调用 `cancel()`。头部与正文按线路顺序检查：读到足以判定非法的名字记号、引用目标、引用跳数或类型 1 载荷边界即停止取数，无须等待 CRC。来源提前结束报告 `truncated` 及实际结束位置；完整但校验失败报告 `crc` 并指向 CRC 字段；未知类型载荷始终按不透明字节计量。
+
+`handler` 抛出的异常以 `receiver` 报告并保留原异常为 cause，不自动重试；收件器随后仍可收下一份。在 `handler` 回调期间对同一实例再次调用 `receive` 立即以 `reentry` 失败且不读取新来源。成功交付后无需 `reset`，指针表不跨回执保留。
+
 `encode(message, compressed=True)` 返回一个压缩帧，传 `compressed=False` 返回原始帧。`Decoder(receiver, compressed=True)` 通过 `feed(bytes_like)` 接收片段，真实 EOF 时调用 `finish()`。对象、记录和问题使用冻结的数据类，名字和区段使用元组。接收器同步执行，每次至多在当前调用栈上交付一帧。进程没有工作队列或后台编解码线程。接收器返回才继续处理输入，其执行时间由调用者控制。处理过程中拒绝重入 `feed`、`finish` 或 `reset`。接收器抛出的普通异常以 `receiver` 报告，并保留原异常作为 cause。失败后及成功结束后，必须调用 `reset(new_receiver)` 才能处理新流。重置清空帧、预算及偏移，沿用实例的原始或压缩模式。已交付的有效前帧保持有效。
 
 ## v1 字节格式
@@ -64,5 +72,7 @@ cmp /tmp/directory.raw /tmp/directory.restored
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/snm-report
 ```
+
+`tests/test_receipt_budget.py` 用固定 61,535 字节样本度量回执退回前的取数：样本含一个类型 0 的根名问题及 15 条类型 2 记录（所有者均为根，载荷为字节 0–255 升序重复 16 次）；坏样本只把问题名根终止符改为 `40` 并重算 CRC。每轮由独立 Python 工作进程构造一个收件器，先验收未改动样本并与独立预期核对，再提交坏样本。预热一轮后实测三轮，取坏样本来源实际返回字节数的最大值（预读和重复获取计入），要求不超过 256。离线环境为 2 CPU、2,048 MiB、128 PID。
 
 基线脚本在临时源码副本编译检查并运行测试。测试会分别在实际 encode 和 decode 子进程同步完暂存、即将替换的屏障处发送 `SIGKILL`，断言旧目标字节未变，再重启正式入口验收输出。固定种子每轮产生两个独立工作进程的三类输入，每类 128 帧。一次预热后测三轮，计时从同时放行到最后一个工作进程完成发布。输入预置与独立原始格式验收位于计时窗外。报告取各轮吞吐中位数并使用 `wait4` 记录工作 PID 的生命周期峰值 RSS，取六个实测进程中的最大值。最后一行 JSON 包含全部测试 stdout/stderr、运行时信息和逐轮数据。镜像名与摘要可以由执行环境通过 `SNM_BASELINE_IMAGE`、`SNM_BASELINE_IMAGE_DIGEST` 传入，缺失时记录为 `unknown`。

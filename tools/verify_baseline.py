@@ -235,7 +235,8 @@ def execute(root):
                         for workload in inputs]),
                 checks=[dict(name=name, passed=True) for name in (
                     'compile and production import', 'golden wire, independent oracle and valid incremental streams',
-                    'malformed frames, limits and terminal reset', 'atomic rejection and competing writer exclusion',
+                    'malformed frames, limits and terminal reset', 'single-receipt intake, early rejection and reuse',
+                    'atomic rejection and competing writer exclusion',
                     'SIGKILL before publication for encode and decode, followed by recovery',
                     'concurrent mixed conversions with independently verified recovery')],
                 measurements=[dict(name='throughput', value=throughput, unit='messages/s'),
