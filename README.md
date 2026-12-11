@@ -58,11 +58,44 @@ cmp /tmp/directory.raw /tmp/directory.restored
 
 转换完并验证真实 EOF 后，以生产解码器读回暂存，核对帧数、字节数和规范原始流 SHA-256。依次执行暂存文件同步、同目录原子替换、父目录同步。替换前失败保留原目标。若返回 `publication_uncertain`，替换已发生而目录同步失败，可重新打开目标核对内容。压缩目标可用 `verify` 检查，原始目标可计算文件 SHA-256，并与源文件的规范原始流摘要比较。依靠本地文件系统提供同目录原子重命名与正确的文件及目录同步语义。发生强杀后可用稳定输入重新运行相同命令。
 
+## 分片队列交换与补传
+
+`suffix_name_messages.shards` 在有序流解码器之外提供面向本地分片队列的发送、收件与补传接口。队列由调用方已有设施承担，库只定义片段信封与收件状态机；不使用磁盘暂存，不创建线程。
+
+- `Fragment(slot, delivery_id, offset, data)`：一个片段携带固定槽位 `0..3`、槽位内严格递增的无符号 64 位投递号、帧内零基字节偏移和原始字节。
+- `ShardSender(frame, *, slot, delivery_id, max_payload)`：构造时用完整 v1 校验确认输入恰好是一帧合法 `SNM1`（也接受 `SNR1`），随后 `fragments()` 按 `1..2048` 的片长上限输出连续片段。原始帧逐字节保留，合法的非规范指针表示不会被重编码。`resend(request)` 直接消费收件方请求，只重发所请求区间的原有字节并继续遵守片长上限；身份不符、区间越界或请求非法时在产出任何片段前拒绝。
+- `ShardReceiver(on_delivery=...)`：四个固定槽位。每次投递必须显式 `open_delivery(slot, delivery_id, total_length)`；槽位已有未结束投递时抛 `SlotBusy`，超出 `65,664` 字节线路数据额度时抛可重试的 `ShardSpaceRetry`（`retryable=True`，已有有效字节保留）。`receive_fragment(fragment)` 返回 `stored`/`duplicate`/`delivered`/`stale`/`unknown`/`rejected` 结果：任意位置先到均可；同内容重叠可重复接收，异内容重叠报 `overlap_conflict`，范围越过声明总长报 `fragment_bounds`，均拒绝该投递并释放数据；字节齐后执行完整 v1 校验，格式错误以 `FormatError(category, offset)` 带回原有类别和帧内零基偏移（如正确 CRC 下的非法指针仍为 `pointer`），通过且与声明总长相符才交付一次。已结束投递号的旧片/重送返回 `stale`，不重复交付也不影响当前投递。`cancel(slot, delivery_id=None)` 主动撤销并释放。
+- `repair_request(slot, delivery_id)` 返回 `RepairAnswer`：未结束时给出至多两个非空、互不重叠的半开区间（取当前最早的两个缺失 run），补齐后再次询问返回 `ended`。`RetransmitRequest` 构造时即校验区间形状。
+
+典型往返：
+
+```python
+from suffix_name_messages import ShardSender, ShardReceiver, Fragment
+
+frame = open('/tmp/receipt.snm', 'rb').read()          # 单个完整 SNM1 v1 帧
+receiver = ShardReceiver(on_delivery=lambda d: deliveries.append(d))
+receiver.open_delivery(0, 1, len(frame))                # 队列元数据：槽位/投递号/总长
+sender = ShardSender(frame, slot=0, delivery_id=1, max_payload=64)
+for fragment in sender.fragments():                     # 调用方把 fragment 放入本地队列
+    receiver.receive_fragment(fragment)                # 队列可乱序、重送、丢片
+while True:                                             # 队列暂时无片时询问补传
+    answer = receiver.repair_request(0, 1)
+    if answer.ended:
+        break
+    for fragment in sender.resend(answer.request):      # 仅重发请求区间内字节
+        receiver.receive_fragment(fragment)
+```
+
+收件器为所有未结束投递按声明总长预留连续缓冲（空位计入 `storage_bytes`/`storage_peak`，默认上限 `65,664`，恰为 65,535 + 三个 43 字节）；重复片段就地比对、不保留副本；每个槽位只保留最新已结束投递号，状态不随重复片段、已结束投递数或无效请求数增长。收齐校验时的整帧临时副本属于允许的当前帧工作空间。
+
 ## 离线验收
 
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/snm-report
+python3 -B tools/verify_shards.py --report-dir /tmp/snm-shard-report
 ```
+
+`tools/verify_shards.py` 是分片交换的固定离线对照：单个 Python 进程内交错驱动四个槽位，夹具与到达顺序固定、无随机输入。槽位 0 是 65,535 字节合法 SNM1 大帧（无问题项；16 条所有者为根、类型 42 的记录，载荷全为 `0x78`，前 15 条各 4,096 字节、末条 3,998 字节），精确扣下 `[0,13)`、`[113,114)`、`[314,315)` 三段，其余 64 字节网格片段按固定 10 位位反序乱序到达，并插入固定的同内容重送与已结束小槽位旧片；槽位 1..3 各送一份 README 的 43 字节黄金帧 `oracle.GOLD`（片长上限 16，固定乱序）。三个小帧按槽位 1、2、3 先于大帧交付，交付对象与 `GOLD_OBJECT` 及独立 `oracle` 原始解释核对，大帧另经 SNR1 改标注重算 CRC 后由独立解释器核对。修复阶段只使用收件方发出的请求：第一次请求含 `[0,13)` 与 `[113,114)`，第二次含 `[314,315)`，确定性结果为 **2 次请求、补传实际携带 15 个帧字节、待收存储峰值 65,664**（验收上限分别为 2、215、65,664）；对照组用单个 `[0,65535)` 请求完整重送，携带 65,535 字节。脚本先运行全部 unittest（含 `tests/test_shards.py` 的冲突重叠、正确 CRC 下非法引用、失败后同槽位高号重试、旧片迟到、资源额度与多洞补传等用例），再做一轮进程内预热和三轮全新进程测量，报告取三轮请求次数、补传字节数与存储峰值的最大值，并写入 `report.json`、日志和 `report.sha256`。脚本记录 cgroup 的 `cpu.max`、`memory.max`、`pids.max`（验收环境固定为 2 CPU、2,048 MiB、128 PID）。
 
 基线脚本在临时源码副本编译检查并运行测试。测试会分别在实际 encode 和 decode 子进程同步完暂存、即将替换的屏障处发送 `SIGKILL`，断言旧目标字节未变，再重启正式入口验收输出。固定种子每轮产生两个独立工作进程的三类输入，每类 128 帧。一次预热后测三轮，计时从同时放行到最后一个工作进程完成发布。输入预置与独立原始格式验收位于计时窗外。报告取各轮吞吐中位数并使用 `wait4` 记录工作 PID 的生命周期峰值 RSS，取六个实测进程中的最大值。最后一行 JSON 包含全部测试 stdout/stderr、运行时信息和逐轮数据。镜像名与摘要可以由执行环境通过 `SNM_BASELINE_IMAGE`、`SNM_BASELINE_IMAGE_DIGEST` 传入，缺失时记录为 `unknown`。
