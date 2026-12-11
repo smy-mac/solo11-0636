@@ -26,7 +26,7 @@ def _write_all(fd, data):
         view = view[written:]
 
 
-def _scan(fd, compressed, output=None, *, deadline=None, source_size=None):
+def _scan(fd, compressed, output=None, *, deadline=None, source_size=None, safe=False):
     digest = hashlib.sha256()
     output_bytes = 0
     decoder = None
@@ -36,13 +36,13 @@ def _scan(fd, compressed, output=None, *, deadline=None, source_size=None):
         raw = encode(message, compressed=False)
         digest.update(raw)
         if output is not None:
-            encoded = encode(message) if not compressed else raw
+            encoded = encode(message, safe=safe) if not compressed else raw
             if output_bytes + len(encoded) > STREAM:
                 raise FormatError('output_limit', decoder.offset)
             _write_all(output, encoded)
             output_bytes += len(encoded)
 
-    decoder = Decoder(receive, compressed=compressed)
+    decoder = Decoder(receive, compressed=compressed, safe=safe)
     try:
         while True:
             if deadline is not None:
@@ -99,7 +99,7 @@ def _remove_stage(parent, name):
     os.unlink(name, dir_fd=parent)
 
 
-def _publish(source_fd, source, compressed, destination, deadline, before_replace):
+def _publish(source_fd, source, compressed, destination, deadline, before_replace, safe=False):
     directory, name = os.path.split(os.fspath(destination))
     if name in ('', '.', '..') or name.casefold().startswith(_PRIVATE):
         raise FormatError('target_name', 0)
@@ -139,11 +139,11 @@ def _publish(source_fd, source, compressed, destination, deadline, before_replac
         try:
             os.fchmod(fd, 0o600)
             size = source.st_size if stat.S_ISREG(source.st_mode) else None
-            result = _scan(source_fd, compressed, fd, deadline=deadline, source_size=size)
+            result = _scan(source_fd, compressed, fd, deadline=deadline, source_size=size, safe=safe)
             offset = result['input_bytes']
             os.lseek(fd, 0, os.SEEK_SET)
             try:
-                checked = _scan(fd, not compressed, source_size=result['output_bytes'])
+                checked = _scan(fd, not compressed, source_size=result['output_bytes'], safe=safe)
             except FormatError as error:
                 raise FormatError('stage_verify', offset) from error
             if any(checked[k] != result[k] for k in ('frames', 'raw_bytes', 'sha256')) or checked['input_bytes'] != result['output_bytes']:
@@ -169,7 +169,7 @@ def _publish(source_fd, source, compressed, destination, deadline, before_replac
                 _remove_stage(parent, stage_name)
 
 
-def run(action, source, destination=None, *, stdin_fd=0, before_replace=None):
+def run(action, source, destination=None, *, stdin_fd=0, before_replace=None, safe=False):
     """Execute the same file operation as the CLI."""
     if action not in ('encode', 'decode', 'verify') or (destination is None) != (action == 'verify'):
         raise ValueError('invalid file operation')
@@ -187,10 +187,11 @@ def run(action, source, destination=None, *, stdin_fd=0, before_replace=None):
         deadline = None if regular else time.monotonic() + 60
         if action != 'verify':
             try:
-                return _publish(fd, info, action == 'decode', destination, deadline, before_replace)
+                return _publish(fd, info, action == 'decode', destination, deadline,
+                                before_replace, safe)
             except OSError as error:
                 raise FormatError('output_io', 0) from error
-        result = _scan(fd, True, deadline=deadline)
+        result = _scan(fd, True, deadline=deadline, safe=safe)
         if regular and _fingerprint(info) != _fingerprint(os.fstat(fd)):
             raise FormatError('input_changed', result['input_bytes'])
         return result

@@ -37,9 +37,14 @@ def main():
         command.add_argument('input')
         if action != 'verify':
             command.add_argument('-o', '--output', required=True)
+        command.add_argument(
+            '--safe', action='store_true',
+            help='opt-in question-free SNM1 encoding for encode, and the '
+                 'dependency acceptance for decode/verify')
     args = parser.parse_args()
     try:
-        result = run(args.action, args.input, getattr(args, 'output', None), before_replace=_test_barrier())
+        result = run(args.action, args.input, getattr(args, 'output', None),
+                     before_replace=_test_barrier(), safe=getattr(args, 'safe', False))
     except FormatError as error:
         print(str(error), file=sys.stderr)
         return 1
