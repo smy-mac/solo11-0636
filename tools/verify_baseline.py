@@ -208,6 +208,120 @@ def capture(command, *, cwd, timeout):
                 stderr=err.decode('utf-8', 'replace'))
 
 
+def repair_worker(archive, repair, log):
+    """One isolated worker: create material, then resolve every adjacent pair."""
+    from suffix_name_messages import create_repair, restore_frames
+
+    try:
+        report = create_repair(archive, repair)
+        starts, frame_bytes = repair_frames(archive.read_bytes())
+        damaged = archive.with_suffix('.damaged')
+        real = os.pread
+        reads = []
+        for index in range(len(frame_bytes) - 1):
+            data = bytearray(archive.read_bytes())
+            for position in (index, index + 1):
+                start = starts[position]
+                data[start:start + len(frame_bytes[position])] = bytes(len(frame_bytes[position]))
+            damaged.write_bytes(data)
+            counter = [0]
+
+            def counted(fd, size, offset):
+                chunk = real(fd, size, offset)
+                counter[0] += len(chunk)
+                return chunk
+
+            from unittest.mock import patch
+            with patch('os.pread', counted):
+                items = restore_frames(repair, damaged, [index + 1, index])
+            check([item.frame for item in items] == [frame_bytes[index + 1], frame_bytes[index]],
+                  f'restored pair {index} differs from the original wire')
+            check([item.offset for item in items] == [starts[index + 1], starts[index]],
+                  f'restored pair {index} has wrong offsets')
+            reads.append(counter[0])
+        log.write_text(json.dumps(dict(repair_bytes=report['repair_bytes'],
+                                       max_read_bytes=max(reads), pairs=len(reads))))
+    except BaseException:
+        traceback.print_exc()
+        os._exit(1)
+    os._exit(0)
+
+
+def repair_frames(stream):
+    starts, frames, cursor = [], [], 0
+    while cursor < len(stream):
+        length = int.from_bytes(stream[cursor + 5:cursor + 9], 'little')
+        starts.append(cursor)
+        frames.append(stream[cursor:cursor + length])
+        cursor += length
+    check(cursor == len(stream) and sum(map(len, frames)) == len(stream), 'repair fixture split failed')
+    return starts, frames
+
+
+def repair_fixture():
+    """Worker-0 benchmark sample with the specified opaque payload substitution."""
+    sys.path.insert(0, str(ROOT / 'tests'))
+    from oracle import dump
+    from suffix_name_messages import Decoder, Message, Record, encode
+
+    rng = random.Random(SEED)
+    raw = {name: [] for name in FILES}
+    for index in range(FRAMES):
+        suffix = (b'Sales', b'Directory', b'Local')
+        owner = (b'node-00',) + suffix
+        names = tuple(((f'node-{i:02}'.encode(),) + suffix, 2) for i in range(12))
+        raw['shared'].append(dump(names, ((owner, 1, suffix), (owner, 7, bytes([index])))))
+        low = tuple(((rng.randbytes(19), rng.randbytes(27)), 42) for _ in range(8))
+        payload = bytes(range(256)) + rng.randbytes(128)
+        raw['opaque'].append(dump(low, ((low[0][0], 65535, payload), ((), 0, b''))))
+        name = (b'chain-' + rng.randbytes(9),)
+        nested, initial = [], name
+        for depth in range(10):
+            name = (bytes([depth, index]),) + name
+            nested.append(((), 1, name))
+        raw['chain'].append(dump(((initial, 1),), tuple(nested)))
+
+    substitution = random.Random(SEED)
+    frames = []
+    for name in FILES:
+        messages = []
+        decoder = Decoder(messages.append, compressed=False)
+        source = b''.join(raw[name])
+        for start in range(0, len(source), 65536):
+            decoder.feed(source[start:start + 65536])
+        decoder.finish()
+        for message in messages:
+            if name == 'opaque':
+                replacement = substitution.randbytes(4096)
+                message = Message(message.questions, tuple(
+                    Record(item.owner, item.type, replacement if item.type == 65535 else item.payload)
+                    for item in message.records))
+            encoded = encode(message)
+            check(len(encoded) <= 65535, 'repair fixture frame is too long')
+            frames.append(encoded)
+    return b''.join(frames)
+
+
+def run_repair_round(directory):
+    """Four fresh processes: one warmup and three measured runs, serial requests."""
+    archive = directory / 'benchmark.snm'
+    archive.write_bytes(repair_fixture())
+    results = []
+    for round_index in range(WARMUP + REPETITIONS):
+        repair = directory / f'repair-{round_index}.snp'
+        log = directory / f'repair-{round_index}.json'
+        pid = os.fork()
+        if pid == 0:
+            repair_worker(archive, repair, log)
+        _, status = os.waitpid(pid, 0)
+        check(os.waitstatus_to_exitcode(status) == 0, f'repair worker {round_index} failed')
+        results.append(json.loads(log.read_text()))
+    measured = results[WARMUP:]
+    return dict(repair_bytes=max(entry['repair_bytes'] for entry in measured),
+                max_read_bytes=max(entry['max_read_bytes'] for entry in measured),
+                pairs=measured[0]['pairs'], rounds=results)
+
+
 def execute(root):
     import compileall
 
@@ -227,19 +341,29 @@ def execute(root):
     measured = rounds[WARMUP:]
     throughput = statistics.median(entry['throughput'] for entry in measured)
     peak = max(value for entry in measured for value in entry['worker_peak_rss_kib'].values())
+    repair_root = root / 'repair'
+    repair_root.mkdir()
+    repair = run_repair_round(repair_root)
+    check(repair['pairs'] == 383, 'repair acceptance covered the wrong pair count')
+    check(repair['repair_bytes'] <= 330_000, 'repair material exceeds its capacity limit')
+    check(repair['max_read_bytes'] <= 27_200, 'local recovery read exceeds its byte budget')
     check(all(math.isfinite(value) and value > 0 for value in (throughput, peak)), 'invalid measurements')
     return dict(kind='systems-baseline-v1', workload=dict(records=RECORDS, concurrency=CONCURRENCY,
                 warmup=WARMUP, repetitions=REPETITIONS, seed=SEED, frames_per_file=FRAMES,
                 files_per_worker=len(FILES), io_block_bytes=65536,
                 inputs=[{name: dict(bytes=len(data), sha256=sha(data)) for name, data in workload.items()}
                         for workload in inputs]),
+                repair=repair,
                 checks=[dict(name=name, passed=True) for name in (
                     'compile and production import', 'golden wire, independent oracle and valid incremental streams',
                     'malformed frames, limits and terminal reset', 'atomic rejection and competing writer exclusion',
                     'SIGKILL before publication for encode and decode, followed by recovery',
-                    'concurrent mixed conversions with independently verified recovery')],
+                    'concurrent mixed conversions with independently verified recovery',
+                    'sealed repair material, localized adjacent-pair recovery and capacity limits')],
                 measurements=[dict(name='throughput', value=throughput, unit='messages/s'),
-                              dict(name='peak_rss', value=peak, unit='KiB')],
+                              dict(name='peak_rss', value=peak, unit='KiB'),
+                              dict(name='repair_bytes', value=repair['repair_bytes'], unit='bytes'),
+                              dict(name='repair_max_read', value=repair['max_read_bytes'], unit='bytes')],
                 rounds=rounds, rss_scope='maximum lifecycle ru_maxrss from wait4 for six measured worker PIDs',
                 test=test, isolated_import=str(suffix_name_messages.__file__))
 

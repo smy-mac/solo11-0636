@@ -6,6 +6,7 @@ import sys
 
 from .codec import FormatError
 from .files import run
+from .repair import create_repair, restore_frames
 
 
 def _test_barrier():
@@ -29,7 +30,7 @@ def _test_barrier():
     return wait
 
 
-def main():
+def _parser():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='action', required=True)
     for action in ('encode', 'decode', 'verify'):
@@ -37,9 +38,40 @@ def main():
         command.add_argument('input')
         if action != 'verify':
             command.add_argument('-o', '--output', required=True)
-    args = parser.parse_args()
+    repair = commands.add_parser('repair')
+    repair.add_argument('input')
+    repair.add_argument('-o', '--output', required=True)
+    restore = commands.add_parser('restore')
+    restore.add_argument('repair')
+    restore.add_argument('damaged')
+    restore.add_argument('-i', '--index', type=int, action='append', required=True)
+    restore.add_argument('-o', '--output', required=True)
+    return parser
+
+
+def _restore(args):
+    replacements = restore_frames(args.repair, args.damaged, args.index)
+    document = [dict(offset=item.offset, frame=item.frame.hex()) for item in replacements]
     try:
-        result = run(args.action, args.input, getattr(args, 'output', None), before_replace=_test_barrier())
+        with open(args.output, 'w', encoding='ascii') as output:
+            json.dump(document, output, sort_keys=True)
+            output.write('\n')
+    except OSError as error:
+        raise FormatError('output_io', 0) from error
+    return dict(frames=len(document), input_bytes=sum(len(item.frame) for item in replacements),
+                offsets=[item.offset for item in replacements])
+
+
+def main():
+    args = _parser().parse_args()
+    try:
+        if args.action == 'restore':
+            result = _restore(args)
+        elif args.action == 'repair':
+            result = create_repair(args.input, args.output)
+        else:
+            result = run(args.action, args.input, getattr(args, 'output', None),
+                         before_replace=_test_barrier())
     except FormatError as error:
         print(str(error), file=sys.stderr)
         return 1
