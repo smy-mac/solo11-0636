@@ -8,7 +8,7 @@ import stat
 import time
 import unicodedata
 
-from .codec import BLOCK, STREAM, Decoder, FormatError, encode
+from .codec import BLOCK, STREAM, Decoder, FormatError, _encode_frame
 
 _PRIVATE = '.snm-v1-'
 
@@ -29,20 +29,37 @@ def _write_all(fd, data):
 def _scan(fd, compressed, output=None, *, deadline=None, source_size=None):
     digest = hashlib.sha256()
     output_bytes = 0
-    decoder = None
 
     def receive(message):
         nonlocal output_bytes
-        raw = encode(message, compressed=False)
-        digest.update(raw)
-        if output is not None:
-            encoded = encode(message) if not compressed else raw
+        if compressed:
+            # Compressed wire cannot be hashed as canonical raw: re-serialize
+            # the decoded object with the literal-only canonical encoding.
+            # The message came from the production decoder, so it is already
+            # validated and within every v1 budget; skip the public preflight.
+            raw = _encode_frame(message, False)
+            digest.update(raw)
+            if output is not None:
+                if output_bytes + len(raw) > STREAM:
+                    raise FormatError('output_limit', decoder.offset)
+                _write_all(output, raw)
+                output_bytes += len(raw)
+        elif output is not None:
+            # Raw source plus a publishing output: this is the encode action,
+            # which emits the deterministic compressed frame. The canonical
+            # raw digest is fed from the exact wire frames by the observer.
+            encoded = _encode_frame(message, True)
             if output_bytes + len(encoded) > STREAM:
                 raise FormatError('output_limit', decoder.offset)
             _write_all(output, encoded)
             output_bytes += len(encoded)
 
-    decoder = Decoder(receive, compressed=compressed)
+    # Every accepted SNR1 frame is itself the canonical literal encoding of
+    # its message (literal names are unique and the CRC is deterministic),
+    # so hashing the reassembled wire frames yields the canonical raw SHA-256
+    # without a second encode pass. Compressed sources need re-serialization.
+    observer = digest.update if not compressed else None
+    decoder = Decoder(receive, compressed=compressed, frame_observer=observer)
     try:
         while True:
             if deadline is not None:

@@ -47,7 +47,10 @@ def _magic(compressed):
 
 
 def _size(name):
-    return 1 + sum(1 + len(label) for label in name)
+    total = 1  # root terminator
+    for label in name:
+        total += 1 + len(label)
+    return total
 
 
 def _validate_name(name):
@@ -94,51 +97,67 @@ def _preflight(message):
 def encode(message, *, compressed=True):
     """Encode one validated object as a deterministic SNM1 or SNR1 frame."""
     _preflight(message)
+    return _encode_frame(message, compressed)
+
+
+def _encode_frame(message, compressed):
+    """Serialize an already-validated Message with the frozen v1 wire rules."""
     output = bytearray(HEADER.size)
     earliest = {}
+    pack16 = U16.pack
+    append = output.append
+    extend = output.extend
 
     def write_name(name):
         count = len(name)
         jumps = 0
         target = None
         if compressed:
+            # Literal size (including the terminator) of every suffix,
+            # computed once from the right; identical to _size(name[index:]).
+            suffix_sizes = [0] * count
+            suffix_size = 1
+            for index in range(count - 1, -1, -1):
+                suffix_size += 1 + len(name[index])
+                suffix_sizes[index] = suffix_size
             for index in range(count):
-                suffix = name[index:]
-                if _size(suffix) > 3 and suffix in earliest:
-                    target, previous_jumps = earliest[suffix]
-                    count = index
-                    jumps = previous_jumps + 1
-                    break
+                if suffix_sizes[index] > 3:
+                    candidate = earliest.get(name[index:])
+                    if candidate is not None:
+                        target, previous_jumps = candidate
+                        count = index
+                        jumps = previous_jumps + 1
+                        break
         positions = []
         for label in name[:count]:
             positions.append(len(output))
-            output.append(len(label))
-            output.extend(label)
+            append(len(label))
+            extend(label)
         if target is None:
-            output.append(0)
+            append(0)
         else:
-            output.append(128)
-            output.extend(U16.pack(target))
+            append(128)
+            extend(pack16(target))
         if compressed and jumps < JUMPS:
             for index, position in enumerate(positions):
                 earliest.setdefault(name[index:], (position, jumps))
 
     for question in message.questions:
         write_name(question.name)
-        output.extend(U16.pack(question.type))
+        extend(pack16(question.type))
     for record in message.records:
         write_name(record.owner)
-        output.extend(U16.pack(record.type))
+        extend(pack16(record.type))
         length_at = len(output)
-        output.extend(b'\0\0')
+        extend(b'\0\0')
         if record.type == 1:
             write_name(record.payload)
         else:
-            output.extend(record.payload)
+            extend(record.payload)
         U16.pack_into(output, length_at, len(output) - length_at - 2)
     HEADER.pack_into(output, 0, _magic(compressed), 1, len(output) + 4,
                      len(message.questions), len(message.records))
-    output.extend(U32.pack(zlib.crc32(output)))
+    extend(U32.pack(zlib.crc32(output)))
     return bytes(output)
 
 
@@ -165,37 +184,40 @@ class _Body:
         if start + 2 > self.end:
             self.fail('field_bounds', start)
         self.charge(2, start)
-        self.pos += 2
+        self.pos = start + 2
         return U16.unpack_from(self.frame, start)[0]
 
     def name(self, end, *, nested=False):
+        frame = self.frame
+        compressed = self.compressed
         start = self.pos
+        pos = start
         spans = []
         suffix = ()
         jumps = 0
         wire_size = 1
         while True:
-            mark = self.pos
+            mark = pos
             if mark >= end:
                 self.fail('name_bounds', mark)
-            token = self.frame[mark]
-            self.pos += 1
+            token = frame[mark]
+            pos = mark + 1
             if token == 0:
                 break
             if 1 <= token <= 63:
-                if self.pos + token > end:
+                if pos + token > end:
                     self.fail('label_bounds', mark)
                 wire_size += token + 1
                 if len(spans) == LABELS or wire_size > NAME:
                     self.fail('name_limit', mark)
                 spans.append((mark, token))
-                self.pos += token
+                pos += token
                 continue
-            if token != 128 or not self.compressed:
+            if token != 128 or not compressed:
                 self.fail('name_token', mark)
-            if self.pos + 2 > end:
+            if pos + 2 > end:
                 self.fail('pointer', mark)
-            target = U16.unpack_from(self.frame, self.pos)[0]
+            target = U16.unpack_from(frame, pos)[0]
             if target >= mark or target not in self.targets:
                 self.fail('pointer', mark)
             suffix, previous_jumps, suffix_size = self.targets[target]
@@ -205,23 +227,26 @@ class _Body:
             wire_size += suffix_size - 1
             if len(spans) + len(suffix) > LABELS or wire_size > NAME:
                 self.fail('name_limit', mark)
-            self.pos += 2
+            pos += 2
             break
-        if nested and self.pos != end:
-            self.fail('nested_length', self.pos)
+        if nested and pos != end:
+            self.fail('nested_length', pos)
         self.charge(wire_size, start)
-        name = tuple(bytes(self.frame[mark + 1:mark + 1 + size]) for mark, size in spans) + suffix
-        if self.compressed:
+        name = tuple(bytes(frame[mark + 1:mark + 1 + size]) for mark, size in spans) + suffix
+        self.pos = pos
+        if compressed:
+            targets = self.targets
             for index, (mark, size) in enumerate(spans):
-                self.targets[mark] = (name[index:], jumps, wire_size)
+                targets[mark] = (name[index:], jumps, wire_size)
                 wire_size -= size + 1
         return name
 
     def parse(self):
-        expected = U32.unpack_from(self.frame, self.end)[0]
-        if zlib.crc32(memoryview(self.frame)[:self.end]) != expected:
+        frame = self.frame
+        expected = U32.unpack_from(frame, self.end)[0]
+        if zlib.crc32(memoryview(frame)[:self.end]) != expected:
             self.fail('crc', self.end)
-        _, _, _, questions, records = HEADER.unpack_from(self.frame)
+        _, _, _, questions, records = HEADER.unpack_from(frame)
         result_questions = tuple(Question(self.name(self.end), self.field()) for _ in range(questions))
         result_records = []
         for _ in range(records):
@@ -238,7 +263,7 @@ class _Body:
                 if size > OPAQUE:
                     self.fail('payload_limit', size_at)
                 self.charge(size, size_at)
-                payload = bytes(self.frame[self.pos:end])
+                payload = bytes(frame[self.pos:end])
                 self.pos = end
             result_records.append(Record(owner, kind, payload))
         if self.pos != self.end:
@@ -248,9 +273,12 @@ class _Body:
 
 class Decoder:
     """Synchronous stream decoder. Reset is required after termination."""
-    def __init__(self, receiver, *, compressed=True):
+    def __init__(self, receiver, *, compressed=True, frame_observer=None):
         self.compressed = compressed
         self._busy = False
+        # Optional internal hook: called once with the complete assembled
+        # frame buffer after a frame has passed every check and delivery.
+        self._frame_observer = frame_observer
         self.reset(receiver)
 
     def reset(self, receiver):
@@ -316,6 +344,9 @@ class Decoder:
                     raise FormatError('receiver', base) from error
                 self.expanded += body.expanded
                 self.frames += 1
+                observer = self._frame_observer
+                if observer is not None:
+                    observer(self._buffer)
                 self._buffer = bytearray()
                 self._needed = HEADER.size
         except BaseException:
